@@ -1,26 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-Estimate per-gate (cell) internal and leakage power from out/cells/*.json
-
-Improvements added:
-- Only consider internal_power attached to OUTPUT pins (default; can disable)
-- Group internal_power entries by related_pin
-- Compute E[internal_power | related_pin] by weighting 'when' branches with probabilities,
-  assuming independent inputs with P(0)=P(1)=0.5 (no VCD).
-  * Exact by truth-table if #vars <= --max-enum-vars (default 12)
-  * Monte Carlo otherwise (default --mc-samples 20000)
-- Use rise/fall separately:
-    P(rise)=P(fall)=toggle_prob/2 (default toggle_prob=0.5 => 0.25 each)
-    contrib = rise_power * P(rise) + fall_power * P(fall)
-    If only rise or only fall exists, assume the missing direction equals the existing one.
-
-Outputs:
-- out/power_estimates.json (includes debug)
-- out/power_estimates.csv  (concise)
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -32,10 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-
-# -----------------------------
-# Basic helpers
-# -----------------------------
 
 def to_float(x: Any) -> Optional[float]:
     if x is None:
@@ -75,39 +51,40 @@ def write_json(path: Path, obj: Any) -> None:
         json.dump(obj, f, ensure_ascii=False, indent=2)
 
 
+def norm_p1_list(s: str) -> List[float]:
+    items = [x.strip() for x in (s or "").split(",") if x.strip()]
+    out: List[float] = []
+    seen = set()
+    for it in items:
+        try:
+            v = float(it)
+        except Exception:
+            raise ValueError(f"Bad p1 value: {it}")
+        v = 0.0 if v < 0 else 1.0 if v > 1 else v
+        key = round(v, 12)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(v)
+    if not out:
+        raise ValueError("Empty --p1-list")
+    return out
+
+
+def p1_col_suffix(p: float) -> str:
+    s = f"{p:.2f}"
+    return s.replace(".", "p").replace("-", "m")
+
+
+def _strip_quotes(s: str) -> str:
+    s = (s or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].strip()
+    return s
+
+
 # -----------------------------
-# Leakage estimation
-# -----------------------------
-
-def estimate_leakage_power(cell: Dict[str, Any]) -> Tuple[Optional[float], str]:
-    """
-    Returns (leakage_value, source)
-    Preference:
-      1) mean(leakage_power[].value) if present and parseable
-      2) cell_leakage_power
-      3) None
-    """
-    leak = cell.get("leakage") or {}
-
-    lp = leak.get("leakage_power")
-    if isinstance(lp, list) and lp:
-        vals = []
-        for item in lp:
-            v = to_float((item or {}).get("value"))
-            if v is not None:
-                vals.append(v)
-        if vals:
-            return (sum(vals) / len(vals), "mean(leakage_power[].value)")
-
-    v = to_float(leak.get("cell_leakage_power"))
-    if v is not None:
-        return (v, "cell_leakage_power")
-
-    return (None, "missing")
-
-
-# -----------------------------
-# Table lookup (index-frac)
+# Table lookup
 # -----------------------------
 
 def table_lookup_power(table: Dict[str, Any], frac: float) -> Optional[float]:
@@ -124,31 +101,19 @@ def table_lookup_power(table: Dict[str, Any], frac: float) -> Optional[float]:
 
     r = pick_index(len(idx1) if idx1 else len(values), frac)
     c = pick_index(len(idx2) if idx2 else len(values[0]), frac)
-
     r = clamp(r, 0, len(values) - 1)
     c = clamp(c, 0, len(values[r]) - 1)
-
     return to_float(values[r][c])
 
 
 # -----------------------------
-# Boolean expression parsing for 'when'
-# Supports: ! ~, &, |, ^, parentheses, postfix apostrophe (A' == !A)
-# Variables: pin names like A1, B2, S, SE, etc.
-# Constants: 0/1, true/false
+# when parser
 # -----------------------------
 
 @dataclass(frozen=True)
 class Tok:
-    kind: str  # "ID","NUM","OP","LP","RP","END"
+    kind: str
     val: str
-
-
-def _strip_quotes(s: str) -> str:
-    s = (s or "").strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        return s[1:-1].strip()
-    return s
 
 
 def tokenize_when(expr: str) -> List[Tok]:
@@ -158,7 +123,7 @@ def tokenize_when(expr: str) -> List[Tok]:
     n = len(s)
 
     def is_id_start(ch: str) -> bool:
-        return ch.isalpha() or ch == "_" or ch == "\\"  # allow escaped names
+        return ch.isalpha() or ch == "_" or ch == "\\"
 
     def is_id(ch: str) -> bool:
         return ch.isalnum() or ch in "._:$[]/\\"  # permissive
@@ -169,31 +134,18 @@ def tokenize_when(expr: str) -> List[Tok]:
             i += 1
             continue
 
-        # parentheses
         if ch == "(":
-            out.append(Tok("LP", ch))
-            i += 1
-            continue
+            out.append(Tok("LP", ch)); i += 1; continue
         if ch == ")":
-            out.append(Tok("RP", ch))
-            i += 1
-            continue
+            out.append(Tok("RP", ch)); i += 1; continue
 
-        # operators (support &&, || as well)
         if ch in "!~&|^'":
             if ch == "&" and i + 1 < n and s[i + 1] == "&":
-                out.append(Tok("OP", "&"))
-                i += 2
-                continue
+                out.append(Tok("OP", "&")); i += 2; continue
             if ch == "|" and i + 1 < n and s[i + 1] == "|":
-                out.append(Tok("OP", "|"))
-                i += 2
-                continue
-            out.append(Tok("OP", ch))
-            i += 1
-            continue
+                out.append(Tok("OP", "|")); i += 2; continue
+            out.append(Tok("OP", ch)); i += 1; continue
 
-        # numbers/const
         if ch.isdigit():
             j = i
             while j < n and s[j].isdigit():
@@ -202,7 +154,6 @@ def tokenize_when(expr: str) -> List[Tok]:
             i = j
             continue
 
-        # identifiers
         if is_id_start(ch):
             j = i + 1
             while j < n and is_id(s[j]):
@@ -211,17 +162,15 @@ def tokenize_when(expr: str) -> List[Tok]:
             i = j
             continue
 
-        # unknown character -> skip (be robust)
         i += 1
 
     out.append(Tok("END", ""))
     return out
 
 
-# AST
 @dataclass
 class Node:
-    kind: str  # "VAR","CONST","NOT","AND","OR","XOR"
+    kind: str
     val: Optional[str] = None
     left: Optional["Node"] = None
     right: Optional["Node"] = None
@@ -241,10 +190,8 @@ class WhenParser:
         return t
 
     def parse(self) -> Node:
-        node = self.parse_or()
-        return node
+        return self.parse_or()
 
-    # precedence: OR lowest, then XOR, then AND, then unary
     def parse_or(self) -> Node:
         node = self.parse_xor()
         while self.peek().kind == "OP" and self.peek().val == "|":
@@ -277,12 +224,9 @@ class WhenParser:
             return Node("NOT", left=child)
 
         node = self.parse_primary()
-
-        # postfix apostrophe: A' => NOT(A)
         while self.peek().kind == "OP" and self.peek().val == "'":
             self.pop()
             node = Node("NOT", left=node)
-
         return node
 
     def parse_primary(self) -> Node:
@@ -307,7 +251,6 @@ class WhenParser:
                 return Node("CONST", val="0")
             return Node("VAR", val=t.val)
 
-        # fallback
         self.pop()
         return Node("CONST", val="0")
 
@@ -341,69 +284,110 @@ def eval_node(node: Node, env: Dict[str, int]) -> int:
     return 0
 
 
-def when_probability(
-    when_expr: str,
-    max_enum_vars: int = 12,
-    mc_samples: int = 20000,
-    rng: Optional[random.Random] = None,
-) -> Tuple[float, int, str]:
-    """
-    Return (probability, n_vars, method)
-    - Exact by enumeration if n_vars <= max_enum_vars
-    - Monte Carlo otherwise
-    """
-    expr = _strip_quotes(when_expr).strip()
-    if not expr:
-        return (1.0, 0, "default")
+# -----------------------------
+# Multi-p1 probability cache
+# -----------------------------
 
-    toks = tokenize_when(expr)
-    ast = WhenParser(toks).parse()
+@dataclass
+class WhenCacheEntry:
+    n_vars: int
+    method: str  # "const","default","enum","mc"
+    sat_count_by_ones: Optional[List[int]] = None
+    ast: Optional[Node] = None
+    vars_list: Optional[List[str]] = None
 
-    vars_set: Set[str] = set()
-    collect_vars(ast, vars_set)
-    vars_list = sorted(vars_set)
-    n_vars = len(vars_list)
 
-    if n_vars == 0:
-        p = float(eval_node(ast, {}))
-        return (p, 0, "const")
+class WhenProbCache:
+    def __init__(self, max_enum_vars: int, mc_samples: int, seed: int):
+        self.max_enum_vars = max_enum_vars
+        self.mc_samples = mc_samples
+        self.seed = seed
+        self._cache: Dict[str, WhenCacheEntry] = {}
 
-    if rng is None:
-        rng = random.Random(0)
+    def _build(self, expr: str) -> WhenCacheEntry:
+        expr2 = _strip_quotes(expr).strip()
+        if not expr2:
+            return WhenCacheEntry(n_vars=0, method="default")
 
-    if n_vars <= max_enum_vars:
-        total = 1 << n_vars
-        hit = 0
-        env: Dict[str, int] = {}
-        for mask in range(total):
-            for i, v in enumerate(vars_list):
-                env[v] = (mask >> i) & 1
-            hit += eval_node(ast, env)
-        return (hit / total, n_vars, "enum")
+        toks = tokenize_when(expr2)
+        ast = WhenParser(toks).parse()
 
-    # Monte Carlo
-    hit = 0
-    env = {}
-    for _ in range(mc_samples):
-        for v in vars_list:
-            env[v] = 1 if rng.random() < 0.5 else 0
-        hit += eval_node(ast, env)
-    return (hit / mc_samples, n_vars, "mc")
+        vars_set: Set[str] = set()
+        collect_vars(ast, vars_set)
+        vars_list = sorted(vars_set)
+        n = len(vars_list)
+
+        if n == 0:
+            v = eval_node(ast, {})
+            hist = [1] if v == 1 else [0]
+            return WhenCacheEntry(n_vars=0, method="const", sat_count_by_ones=hist)
+
+        if n <= self.max_enum_vars:
+            sat_by_ones = [0] * (n + 1)
+            env: Dict[str, int] = {}
+            for mask in range(1 << n):
+                ones = 0
+                for i, vname in enumerate(vars_list):
+                    bit = (mask >> i) & 1
+                    env[vname] = bit
+                    ones += bit
+                if eval_node(ast, env) == 1:
+                    sat_by_ones[ones] += 1
+            return WhenCacheEntry(n_vars=n, method="enum", sat_count_by_ones=sat_by_ones)
+
+        return WhenCacheEntry(n_vars=n, method="mc", ast=ast, vars_list=vars_list)
+
+    def probabilities(self, expr: str, p1_list: List[float]) -> Tuple[List[float], int, str]:
+        expr2 = _strip_quotes(expr).strip()
+        if expr2 not in self._cache:
+            self._cache[expr2] = self._build(expr2)
+        e = self._cache[expr2]
+
+        if e.method == "default":
+            return ([1.0 for _ in p1_list], 0, "default")
+
+        if e.method == "const":
+            v = 1.0 if (e.sat_count_by_ones and e.sat_count_by_ones[0] == 1) else 0.0
+            return ([v for _ in p1_list], 0, "const")
+
+        if e.method == "enum":
+            n = e.n_vars
+            hist = e.sat_count_by_ones or [0] * (n + 1)
+            probs: List[float] = []
+            for p1 in p1_list:
+                p1 = 0.0 if p1 < 0 else 1.0 if p1 > 1 else p1
+                p0 = 1.0 - p1
+                s = 0.0
+                for k, cnt in enumerate(hist):
+                    if cnt:
+                        s += cnt * (p1 ** k) * (p0 ** (n - k))
+                probs.append(s)
+            return (probs, n, "enum")
+
+        # MC per p1
+        assert e.ast is not None and e.vars_list is not None
+        ast = e.ast
+        vars_list = e.vars_list
+        n = e.n_vars
+
+        probs = []
+        for p1 in p1_list:
+            rng = random.Random(self.seed)
+            hit = 0
+            env: Dict[str, int] = {}
+            for _ in range(self.mc_samples):
+                for v in vars_list:
+                    env[v] = 1 if rng.random() < p1 else 0
+                hit += eval_node(ast, env)
+            probs.append(hit / self.mc_samples)
+        return (probs, n, "mc")
 
 
 # -----------------------------
-# Internal power estimation
+# Internal power
 # -----------------------------
 
 def entry_internal_contrib(ip_entry: Dict[str, Any], frac: float, toggle_prob: float) -> Optional[float]:
-    """
-    For one internal_power entry, compute expected contribution for a single related_pin,
-    using rise/fall probabilities:
-      P(rise)=P(fall)=toggle_prob/2
-
-    contrib = rise_power * P(rise) + fall_power * P(fall)
-    If only one direction exists, assume the other equals it (contrib = value * toggle_prob).
-    """
     tables = (ip_entry or {}).get("tables") or {}
     rise_tbl = tables.get("rise_power")
     fall_tbl = tables.get("fall_power")
@@ -417,41 +401,28 @@ def entry_internal_contrib(ip_entry: Dict[str, Any], frac: float, toggle_prob: f
     if rise_v is None and fall_v is None:
         return None
     if rise_v is None:
-        # assume rise == fall
         return float(fall_v) * float(toggle_prob)
     if fall_v is None:
         return float(rise_v) * float(toggle_prob)
-
     return float(rise_v) * pr + float(fall_v) * pf
 
 
-def estimate_internal_power(
+def estimate_internal_mean_var_multi_p1(
     cell: Dict[str, Any],
     frac: float,
     toggle_prob: float,
+    p1_list: List[float],
+    when_cache: WhenProbCache,
     output_pins_only: bool = True,
-    max_enum_vars: int = 12,
-    mc_samples: int = 20000,
-    seed: int = 0,
-) -> Tuple[Dict[str, float], Dict[str, Any]]:
-    """
-    Return:
-      (internal_stats, debug)
-    where internal_stats contains:
-      - typical (prob-weighted expected internal)
-      - best    (minimum branch)
-      - worst   (maximum branch)
-    """
+) -> Tuple[Dict[float, Dict[str, float]], Dict[str, Any]]:
     pins = cell.get("pins") or {}
-    rng = random.Random(seed)
-
-    # related_pin -> list of (when_expr, contrib)
     per_related: Dict[str, List[Tuple[Optional[str], float]]] = {}
 
     debug: Dict[str, Any] = {
         "output_pins_only": output_pins_only,
         "toggle_prob": toggle_prob,
         "index_frac": frac,
+        "p1_list": p1_list,
         "used_entries": 0,
         "skipped_entries": 0,
         "used_related_pins": 0,
@@ -462,7 +433,6 @@ def estimate_internal_power(
     for pin_name, pin in pins.items():
         pin = pin or {}
         direction = str(pin.get("direction") or "").strip().lower()
-
         if output_pins_only and direction != "output":
             continue
 
@@ -489,15 +459,13 @@ def estimate_internal_power(
             per_related.setdefault(related_pin, []).append((when_expr, float(contrib)))
             debug["used_entries"] += 1
 
-    total_typical = 0.0
-    total_best = 0.0
-    total_worst = 0.0
+    cell_mean = {p: 0.0 for p in p1_list}
+    cell_var = {p: 0.0 for p in p1_list}
 
     for rp, entries in per_related.items():
         if not entries:
             continue
 
-        # split conditional vs default
         conds: List[Tuple[str, float]] = []
         defaults: List[float] = []
         for w, c in entries:
@@ -507,74 +475,67 @@ def estimate_internal_power(
             else:
                 conds.append((w2, c))
 
-        # compute best/worst across all available branches (including defaults)
-        all_vals = [c for _, c in conds] + defaults
-        rp_best = min(all_vals) if all_vals else 0.0
-        rp_worst = max(all_vals) if all_vals else 0.0
-
         default_base = (sum(defaults) / len(defaults)) if defaults else None
 
-        # probability-weighted typical
-        probs: List[Tuple[float, float, int, str]] = []  # (p, contrib, n_vars, method)
-        sum_p = 0.0
-        max_vars = 0
-        methods = {}
+        if not conds:
+            x = float(default_base or 0.0)
+            for p in p1_list:
+                cell_mean[p] += x
+            debug["used_related_pins"] += 1
+            continue
 
-        for wexpr, c in conds:
-            p, nv, method = when_probability(
-                wexpr, max_enum_vars=max_enum_vars, mc_samples=mc_samples, rng=rng
-            )
-            probs.append((p, c, nv, method))
-            sum_p += p
-            max_vars = max(max_vars, nv)
-            methods[method] = methods.get(method, 0) + 1
+        when_probs: List[List[float]] = []
+        for wexpr, _c in conds:
+            probs, _nv, _method = when_cache.probabilities(wexpr, p1_list)
+            when_probs.append(probs)
 
-        eps = 1e-9
-        normalized = False
+        eps = 1e-12
+        for j, p in enumerate(p1_list):
+            pis = [when_probs[i][j] for i in range(len(conds))]
+            sum_p = sum(pis)
 
-        if not probs:
-            # only default branches
-            rp_typical = float(default_base or 0.0)
-        else:
-            if default_base is not None and sum_p < 1.0 + eps:
-                # assume (approximately) mutually-exclusive and not fully covering => remainder goes to default
-                remainder = max(0.0, 1.0 - sum_p)
-                rp_typical = sum(p * c for (p, c, _, _) in probs) + remainder * float(default_base)
+            E = 0.0
+            E2 = 0.0
+
+            if default_base is not None and sum_p < 1.0 + 1e-9:
+                rem = max(0.0, 1.0 - sum_p)
+                for (pi, (_w, c)) in zip(pis, conds):
+                    E += pi * c
+                    E2 += pi * (c * c)
+                E += rem * float(default_base)
+                E2 += rem * float(default_base) * float(default_base)
             else:
-                # either no default or sum_p > 1 (overlap or non-exhaustive)
-                # normalize by sum_p to avoid over/under-counting
                 if sum_p <= eps:
-                    # degenerate: fallback to average
-                    rp_typical = sum(c for (_, c, _, _) in probs) / len(probs)
+                    vals = [c for (_w, c) in conds]
+                    x = sum(vals) / len(vals)
+                    E = x
+                    E2 = x * x
                 else:
-                    normalized = True
-                    rp_typical = sum(p * c for (p, c, _, _) in probs) / sum_p
+                    inv = 1.0 / sum_p
+                    for (pi, (_w, c)) in zip(pis, conds):
+                        pp = pi * inv
+                        E += pp * c
+                        E2 += pp * (c * c)
 
-        total_typical += rp_typical
-        total_best += rp_best
-        total_worst += rp_worst
+            var = E2 - E * E
+            if var < 0 and var > -1e-12:
+                var = 0.0
+
+            cell_mean[p] += E
+            cell_var[p] += var
 
         debug["used_related_pins"] += 1
-        debug["per_related_pin"][rp] = {
-            "n_entries": len(entries),
-            "n_conditional": len(conds),
-            "n_default": len(defaults),
-            "sum_when_prob": sum_p,
-            "normalized": normalized,
-            "max_when_vars": max_vars,
-            "when_methods": methods,
-            "typical": rp_typical,
-            "best": rp_best,
-            "worst": rp_worst,
-            "default_base": default_base,
+
+    stats_by_p1: Dict[float, Dict[str, float]] = {}
+    for p in p1_list:
+        v = cell_var[p]
+        stats_by_p1[p] = {
+            "mean": cell_mean[p],
+            "var": v,
+            "std": math.sqrt(v) if v > 0 else 0.0,
         }
 
-    stats = {
-        "typical": total_typical,
-        "best": total_best,
-        "worst": total_worst,
-    }
-    return stats, debug
+    return stats_by_p1, debug
 
 
 # -----------------------------
@@ -585,85 +546,84 @@ def compute_all(
     out_dir: Path,
     frac: float,
     toggle_prob: float,
+    p1_list: List[float],
     output_pins_only: bool,
     max_enum_vars: int,
     mc_samples: int,
     seed: int,
+    write_debug: bool,
 ) -> List[Dict[str, Any]]:
     cells_dir = out_dir / "cells"
     if not cells_dir.exists():
-        raise FileNotFoundError(f"Missing directory: {cells_dir} (did you run the cache/export step?)")
+        raise FileNotFoundError(f"Missing directory: {cells_dir}")
+
+    when_cache = WhenProbCache(max_enum_vars=max_enum_vars, mc_samples=mc_samples, seed=seed)
 
     results: List[Dict[str, Any]] = []
-
     for cell_path in sorted(cells_dir.glob("*.json")):
         cell = read_json(cell_path)
         name = cell.get("name") or cell_path.stem
 
-        leak_v, leak_src = estimate_leakage_power(cell)
-
-        internal_stats, internal_dbg = estimate_internal_power(
+        stats_by_p1, dbg = estimate_internal_mean_var_multi_p1(
             cell,
             frac=frac,
             toggle_prob=toggle_prob,
+            p1_list=p1_list,
+            when_cache=when_cache,
             output_pins_only=output_pins_only,
-            max_enum_vars=max_enum_vars,
-            mc_samples=mc_samples,
-            seed=seed,
         )
 
-        internal_typ = internal_stats["typical"]
-        internal_best = internal_stats["best"]
-        internal_worst = internal_stats["worst"]
-
-        rec = {
+        rec: Dict[str, Any] = {
             "cell": name,
             "area": to_float(cell.get("area")),
-            "leakage_power": leak_v,
-            "leakage_source": leak_src,
-
-            # keep compatibility: internal_power_est == typical
-            "internal_power_est": internal_typ,
-            "internal_power_typical": internal_typ,
-            "internal_power_best": internal_best,
-            "internal_power_worst": internal_worst,
-
             "toggle_prob": toggle_prob,
             "index_frac": frac,
             "internal_output_only": output_pins_only,
             "when_max_enum_vars": max_enum_vars,
             "when_mc_samples": mc_samples,
             "seed": seed,
-
-            "total_power_est": internal_typ + (leak_v or 0.0),
-            "total_power_best": internal_best + (leak_v or 0.0),
-            "total_power_worst": internal_worst + (leak_v or 0.0),
-
-            "internal_debug": internal_dbg,
-            "source_file": str(cell_path),
         }
+
+        for p in p1_list:
+            suf = p1_col_suffix(p)
+            mean = stats_by_p1[p]["mean"]
+            std = stats_by_p1[p]["std"]
+            rec[f"1sigmatotal_p1_{suf}"] = mean + std
+
+        if write_debug:
+            rec["internal_debug"] = dbg
+            rec["source_file"] = str(cell_path)
+
         results.append(rec)
 
-    # sort by typical total desc
-    results.sort(key=lambda r: (r["total_power_est"] if r["total_power_est"] is not None else -1.0), reverse=True)
+    mid = p1_list[len(p1_list) // 2]
+    mid_suf = p1_col_suffix(mid)
+    sort_key = f"1sigmatotal_p1_{mid_suf}"
+    results.sort(key=lambda r: float(r.get(sort_key, 0.0)), reverse=True)
     return results
 
 
-def write_outputs(out_dir: Path, results: List[Dict[str, Any]]) -> None:
+def write_outputs(out_dir: Path, results: List[Dict[str, Any]], p1_list: List[float], write_debug: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_json(out_dir / "power_estimates.json", results)
+    json_name = "internal_multi.json" if write_debug else "internal_multi_nodbg.json"
+    write_json(out_dir / json_name, results)
 
-    csv_path = out_dir / "power_estimates.csv"
-    fields = [
+    csv_path = out_dir / "internal_multi.csv"
+    base_fields = [
         "cell", "area",
-        "leakage_power", "leakage_source",
-        "internal_power_typical", "internal_power_best", "internal_power_worst",
-        "total_power_est", "total_power_best", "total_power_worst",
         "toggle_prob", "index_frac",
         "internal_output_only",
         "when_max_enum_vars", "when_mc_samples",
     ]
+
+    per_p1_fields: List[str] = []
+    for p in p1_list:
+        suf = p1_col_suffix(p)
+        per_p1_fields.append(f"1sigmatotal_p1_{suf}")
+
+    fields = base_fields + per_p1_fields
+
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
@@ -672,48 +632,47 @@ def write_outputs(out_dir: Path, results: List[Dict[str, Any]]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Estimate per-gate internal/leakage power from out/cells/*.json")
-    ap.add_argument("--out-dir", default="out", help="Project output directory containing cells/ (default: out)")
-    ap.add_argument("--index-frac", type=float, default=1.0 / 3.0,
-                    help="Index pick fraction for both index_1 and index_2 in [0,1] (default: 0.3333)")
-    ap.add_argument("--toggle-prob", type=float, default=0.5,
-                    help="Assumed toggle probability for related input (default: 0.5). rise/fall each use toggle_prob/2.")
-    ap.add_argument("--include-non-output-pins", action="store_true",
-                    help="If set, also consider internal_power attached to non-output pins (not recommended).")
-    ap.add_argument("--max-enum-vars", type=int, default=12,
-                    help="Max vars in 'when' to do exact enumeration (default: 12). Larger uses Monte Carlo.")
-    ap.add_argument("--mc-samples", type=int, default=20000,
-                    help="Monte Carlo samples for 'when' probability when too many vars (default: 20000).")
-    ap.add_argument("--seed", type=int, default=0, help="Random seed for Monte Carlo (default: 0).")
-    ap.add_argument("--top", type=int, default=10, help="Show top N cells (default: 10)")
+    ap = argparse.ArgumentParser(description="Internal power 1-sigma total (mean+std) for multiple p1 values")
+    ap.add_argument("--out-dir", default="out")
+    ap.add_argument("--index-frac", type=float, default=1.0 / 3.0)
+    ap.add_argument("--toggle-prob", type=float, default=0.5)
+    ap.add_argument("--p1-list", required=True, help="e.g. 0,0.1,0.5,0.9,1")
+    ap.add_argument("--include-non-output-pins", action="store_true")
+    ap.add_argument("--max-enum-vars", type=int, default=12)
+    ap.add_argument("--mc-samples", type=int, default=20000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-debug", action="store_true")
+    ap.add_argument("--top", type=int, default=10)
     args = ap.parse_args()
 
+    p1_list = norm_p1_list(args.p1_list)
     out_dir = Path(args.out_dir).resolve()
     output_only = not args.include_non_output_pins
+    write_debug = not args.no_debug
 
     results = compute_all(
         out_dir,
         frac=args.index_frac,
         toggle_prob=args.toggle_prob,
+        p1_list=p1_list,
         output_pins_only=output_only,
         max_enum_vars=args.max_enum_vars,
         mc_samples=args.mc_samples,
         seed=args.seed,
+        write_debug=write_debug,
     )
-    write_outputs(out_dir, results)
+    write_outputs(out_dir, results, p1_list=p1_list, write_debug=write_debug)
 
-    print(f"[Done] Wrote: {out_dir / 'power_estimates.json'}")
-    print(f"[Done] Wrote: {out_dir / 'power_estimates.csv'}\n")
+    print(f"[Done] Wrote CSV:  {out_dir / 'internal_multi.csv'}")
+    print(f"[Done] Wrote JSON: {out_dir / ('internal_multi.json' if write_debug else 'internal_multi_nodbg.json')}\n")
 
-    print(f"Top {min(args.top, len(results))} cells by total_power_est (typical):")
+    mid = p1_list[len(p1_list) // 2]
+    mid_suf = p1_col_suffix(mid)
+    k_1sig = f"1sigmatotal_p1_{mid_suf}"
+
+    print(f"Top {min(args.top, len(results))} cells by 1sigmatotal at p1={mid:.2f}:")
     for r in results[: args.top]:
-        leak = (r["leakage_power"] or 0.0)
-        print(
-            f"  {r['cell']:<20s} total={r['total_power_est']:.6g}  "
-            f"internal={r['internal_power_typical']:.6g}  leak={leak:.6g}  "
-            f"[best={r['internal_power_best']:.6g}, worst={r['internal_power_worst']:.6g}] "
-            f"(idx_frac={r['index_frac']:.2f}, toggle={r['toggle_prob']:.2f})"
-        )
+        print(f"  {r['cell']:<20s} 1sigmatotal={float(r[k_1sig]):.6g}")
 
     return 0
 
